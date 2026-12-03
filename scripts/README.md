@@ -38,7 +38,10 @@ skip / download worthy / favorite).
 - Never removes a local folder that is not in `skip` (local-only courses survive)
 - Fails closed: no policy, an invalid policy or an unreachable download server aborts before the disk is touched
 - Copies through a staging directory and moves files into place, as before
-- Refuses to copy when the drive lacks room for the changed files plus a 5 GB margin
+- Removes skip courses **before** copying, so the freed space is available
+- Copies one course at a time in priority order: favorites, then other wanted courses, then courses not yet tagged
+- Keeps `courseSyncMinFreeGB` (default 5) free on the courses drive. A course that does not fit is left out and
+  listed; once a wanted course is left out, untagged courses are not copied either. The run then exits with code 2
 
 ```powershell
 .\sync-courses2.ps1 -DryRun             # show what would be removed and copied
@@ -47,12 +50,12 @@ skip / download worthy / favorite).
 .\sync-courses2.ps1 -NoDelete           # copy only
 ```
 
-Exit codes: `0` ok, `1` aborted before any change, `2` finished with errors. Each run is appended to
+Exit codes: `0` ok, `1` aborted before any change, `2` finished with errors or with courses left out for lack of space. Each run is appended to
 `<logPath>\course-sync-<yyyy-MM>.log`.
 
 Configuration (`config/shared.json`, per-bay overrides in `config/bays.json`):
 `courseSyncSource`, `courseSyncDestination`, `courseSyncStagingPath`, `coursePolicyUrl`,
-`coursePolicyTokenFile`, `courseSyncMaxDelete`.
+`coursePolicyTokenFile`, `courseSyncMaxDelete`, `courseSyncMinFreeGB`.
 
 Per-bay setup: put the policy token (`GSPRO_POLICY_TOKEN` of the web app) in
 `C:\SimGolf\course-policy-token.txt`. It is a secret and stays out of the repo.

@@ -22,6 +22,12 @@
                                 (default C:\SimGolf\course-policy-token.txt)
       courseSyncMaxDelete       largest number of folders one run may remove
                                 without -AllowMassDelete (default 50)
+      courseSyncMinFreeGB       space kept free on the courses drive (default 5)
+
+    Skip folders are removed before anything is copied. Courses are then copied
+    one at a time, favorites first, then other wanted courses, then undecided
+    ones. A course that does not fit is left out, and once a wanted course is
+    left out no undecided course is copied.
 
 .PARAMETER DryRun
     Show what would be removed and copied. Changes nothing on disk.
@@ -42,10 +48,12 @@
 .PARAMETER PolicyUrl
 .PARAMETER TokenFile
 .PARAMETER MaxDelete
+.PARAMETER MinFreeGB
     Override the corresponding config value (testing).
 
 .NOTES
-    Exit codes: 0 ok, 1 aborted before any change, 2 finished with errors.
+    Exit codes: 0 ok, 1 aborted before any change, 2 finished with errors or
+    with courses left out for lack of space.
     Written for Windows PowerShell 5.1.
 #>
 [CmdletBinding()]
@@ -59,7 +67,8 @@ param(
     [string]$Staging,
     [string]$PolicyUrl,
     [string]$TokenFile,
-    [int]$MaxDelete = -1
+    [int]$MaxDelete = -1,
+    [double]$MinFreeGB = -1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -85,6 +94,9 @@ $tokenFile = Get-Setting $TokenFile   'coursePolicyTokenFile' 'C:\SimGolf\course
 $deleteLimit = 50
 if ($null -ne $config.courseSyncMaxDelete) { $deleteLimit = [int]$config.courseSyncMaxDelete }
 if ($MaxDelete -ge 0) { $deleteLimit = $MaxDelete }
+$keepFreeGB = 5.0
+if ($null -ne $config.courseSyncMinFreeGB) { $keepFreeGB = [double]$config.courseSyncMinFreeGB }
+if ($MinFreeGB -ge 0) { $keepFreeGB = $MinFreeGB }
 
 $remote  = $remote.TrimEnd('\')
 $local   = $local.TrimEnd('\')
@@ -166,6 +178,12 @@ foreach ($f in @($policy.wanted) + @($policy.protected)) {
     if (-not (Test-FolderName ([string]$f))) { Stop-Sync "The policy has an invalid wanted/protected folder name: '$f'" }
     [void]$keepSet.Add([string]$f)
 }
+$favoriteSet = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+if ($propNames -contains 'courses') {
+    foreach ($c in @($policy.courses)) {
+        if ($null -ne $c -and $c.status -eq 'favorite' -and $c.courseFolder) { [void]$favoriteSet.Add([string]$c.courseFolder) }
+    }
+}
 foreach ($f in @($policy.skip)) {
     if ($null -eq $f) { continue }
     if (-not (Test-FolderName ([string]$f))) { Stop-Sync "The policy has an invalid skip folder name: '$f'" }
@@ -243,16 +261,15 @@ if ($NoDelete) {
     }
 }
 
-# --- 4. Find what differs ---
+# --- 4. Find what differs, per course ---
 Write-Log "--- Phase 2: Analyzing differences ---" 'Cyan'
-$filesToSync = New-Object System.Collections.Generic.List[PSObject]
-$bytesToSync = [long]0
+$plans = New-Object System.Collections.Generic.List[PSObject]
+$prefixLength = $remote.Length
 $index = 0
 foreach ($courseDir in $toCopy) {
     $index++
     Write-Progress -Id 1 -Activity 'Analyzing' -Status "$index of $($toCopy.Count): $($courseDir.Name)" `
         -PercentComplete (($index / $toCopy.Count) * 100)
-    $prefixLength = $remote.Length
     try {
         $remoteFiles = @(Get-ChildItem -LiteralPath $courseDir.FullName -Recurse -File -ErrorAction Stop)
     } catch {
@@ -260,105 +277,182 @@ foreach ($courseDir in $toCopy) {
         $errors++
         continue
     }
+    $files = New-Object System.Collections.Generic.List[PSObject]
+    $bytes = [long]0
     foreach ($rFile in $remoteFiles) {
         $relative = $rFile.FullName.Substring($prefixLength).TrimStart('\')
         $lPath = Join-Path $local $relative
         $lFile = $null
         if (Test-Path -LiteralPath $lPath -PathType Leaf) { $lFile = Get-Item -LiteralPath $lPath -Force }
         if ($null -eq $lFile -or $lFile.LastWriteTime -lt $rFile.LastWriteTime -or $lFile.Length -ne $rFile.Length) {
-            $filesToSync.Add([PSCustomObject]@{
-                    Source      = $rFile.FullName
+            $files.Add([PSCustomObject]@{
                     SourceDir   = $rFile.DirectoryName
                     RelativeDir = $rFile.DirectoryName.Substring($prefixLength).TrimStart('\')
                     Name        = $rFile.Name
-                    Length      = $rFile.Length
                 })
-            $bytesToSync += $rFile.Length
+            $bytes += $rFile.Length
         }
     }
+    if ($files.Count -eq 0) { continue }
+    # Favorites first, then the rest of wanted, then undecided courses.
+    $priority = 2
+    if ($favoriteSet.Contains($courseDir.Name)) { $priority = 0 }
+    elseif ($keepSet.Contains($courseDir.Name)) { $priority = 1 }
+    $plans.Add([PSCustomObject]@{ Name = $courseDir.Name; Priority = $priority; Files = $files; Bytes = $bytes })
 }
 Write-Progress -Id 1 -Activity 'Analyzing' -Completed
 
-function Format-Size([long]$Bytes) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
+function Format-Size([long]$Bytes) {
+    if ($Bytes -ge 1GB) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
+    return ('{0:N0} MB' -f ($Bytes / 1MB))
+}
+function Get-FreeBytes {
+    # $null when free space cannot be read (for example a UNC destination).
+    try {
+        $root = [System.IO.Path]::GetPathRoot((Get-Item -LiteralPath $local).FullName)
+        return (New-Object System.IO.DriveInfo $root).AvailableFreeSpace
+    } catch { return $null }
+}
+$priorityLabel = @('favorite', 'wanted', 'undecided')
 
-if ($filesToSync.Count -eq 0) {
+if ($plans.Count -eq 0) {
     $timer.Stop()
     Write-Log "All courses are already in sync. (Time: $($timer.Elapsed.ToString('mm\:ss')))" 'Green'
     if ($errors -gt 0) { Write-Log "Finished with $errors error(s)." 'Red'; exit 2 }
     exit 0
 }
 
-$coursesToSync = @($filesToSync | ForEach-Object { $_.RelativeDir.Split('\')[0] } | Sort-Object -Unique)
-Write-Log ("{0} file(s) in {1} course(s) to copy, {2}." -f $filesToSync.Count, $coursesToSync.Count, (Format-Size $bytesToSync)) 'Yellow'
+$plans = @($plans | Sort-Object Priority, Name)
+$totalBytes = [long]0
+foreach ($p in $plans) { $totalBytes += $p.Bytes }
+$margin = [long]($keepFreeGB * 1GB)
+$free = Get-FreeBytes
+Write-Log ("{0} course(s) to copy, {1}. Order: favorites, wanted, undecided." -f $plans.Count, (Format-Size $totalBytes)) 'Yellow'
+if ($null -ne $free) {
+    Write-Log ("Free on the courses drive: {0}; {1} is kept free." -f (Format-Size $free), (Format-Size $margin)) 'Cyan'
+} else {
+    Write-Log 'Free space on the courses drive could not be read; copying without a space check.' 'Yellow'
+}
 
-# Free space: the copy passes through staging, then moves into place.
-$drive = (Get-Item -LiteralPath $local).PSDrive
-$margin = [long]5GB
-if ($drive -and $null -ne $drive.Free) {
-    Write-Log ("Free on {0}: {1}" -f $drive.Name, (Format-Size $drive.Free)) 'Cyan'
-    if (-not $DryRun -and ($drive.Free - $margin) -lt $bytesToSync) {
-        Write-Log ("NOT COPYING: needs {0} plus a {1} margin, only {2} free. Tag more courses skip." -f `
-                (Format-Size $bytesToSync), (Format-Size $margin), (Format-Size $drive.Free)) 'Red'
-        exit 2
+# In a dry run nothing has been removed, so add what removal would free.
+$budget = $null
+if ($null -ne $free) { $budget = $free - $margin }
+if ($DryRun -and $null -ne $budget -and $toRemove.Count -gt 0) {
+    $freed = [long]0
+    foreach ($dir in $toRemove) {
+        $sum = (Get-ChildItem -LiteralPath $dir.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+        if ($sum) { $freed += [long]$sum }
     }
+    Write-Log ("Removing the skip courses would free {0}." -f (Format-Size $freed)) 'Cyan'
+    $budget += $freed
 }
 
-if ($DryRun) {
-    foreach ($c in ($coursesToSync | Select-Object -First 40)) { Write-Log "  Would copy: $c" 'Yellow' }
-    if ($coursesToSync.Count -gt 40) { Write-Log "  ... and $($coursesToSync.Count - 40) more" 'Yellow' }
-    $timer.Stop()
-    Write-Log "Dry run finished in $($timer.Elapsed.ToString('mm\:ss')). Nothing was changed." 'Green'
-    exit 0
+# --- 5. Copy course by course through staging, then move into place ---
+if (-not $DryRun) {
+    Write-Log "--- Phase 3: Staging and move ---" 'Cyan'
+    if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    New-Item -ItemType Directory -Path $staging -Force | Out-Null
 }
 
-# --- 5. Copy through staging, then move into place ---
-Write-Log "--- Phase 3: Staging and move ---" 'Cyan'
-if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
-New-Item -ItemType Directory -Path $staging -Force | Out-Null
+$copied = 0
+$noRoom = New-Object System.Collections.Generic.List[PSObject]
+$wantedLeftOut = $false
+$courseCount = 0
+foreach ($plan in $plans) {
+    $courseCount++
+    $label = $priorityLabel[$plan.Priority]
 
-$folders = @($filesToSync | Group-Object SourceDir)
-$folderCount = 0
-foreach ($folder in $folders) {
-    $folderCount++
-    $sourceDir = $folder.Name
-    $relative = $folder.Group[0].RelativeDir
-    $currentStagingDir = Join-Path $staging $relative
-    $currentLocalDir = Join-Path $local $relative
+    # Space is checked per course. Once a wanted course does not fit, undecided
+    # courses are not copied either, so the room stays available for wanted ones.
+    if (-not $DryRun) {
+        $free = Get-FreeBytes
+        if ($null -ne $free) { $budget = $free - $margin }
+    }
+    $fits = ($null -eq $budget) -or ($plan.Bytes -le $budget)
+    if ($fits -and $plan.Priority -eq 2 -and $wantedLeftOut) { $fits = $false }
+    if (-not $fits) {
+        $noRoom.Add($plan)
+        if ($plan.Priority -lt 2) { $wantedLeftOut = $true }
+        continue
+    }
 
-    Write-Progress -Id 1 -Activity 'Overall sync progress' -Status "Folder $folderCount of $($folders.Count): $relative" `
-        -PercentComplete (($folderCount / $folders.Count) * 100)
+    if ($DryRun) {
+        if ($null -ne $budget) { $budget -= $plan.Bytes }
+        $copied++
+        if ($copied -le 40) { Write-Log ("  Would copy ({0}): {1}, {2}" -f $label, $plan.Name, (Format-Size $plan.Bytes)) 'Yellow' }
+        continue
+    }
 
-    try {
-        if (-not (Test-Path -LiteralPath $currentStagingDir)) { New-Item -ItemType Directory -Path $currentStagingDir -Force | Out-Null }
-        if (-not (Test-Path -LiteralPath $currentLocalDir)) { New-Item -ItemType Directory -Path $currentLocalDir -Force | Out-Null }
+    Write-Progress -Id 1 -Activity 'Overall sync progress' -Status "Course $courseCount of $($plans.Count): $($plan.Name)" `
+        -PercentComplete (($courseCount / $plans.Count) * 100)
+    $courseFailed = $false
+    foreach ($folder in @($plan.Files | Group-Object SourceDir)) {
+        $sourceDir = $folder.Name
+        $relative = $folder.Group[0].RelativeDir
+        $currentStagingDir = Join-Path $staging $relative
+        $currentLocalDir = Join-Path $local $relative
+        try {
+            if (-not (Test-Path -LiteralPath $currentStagingDir)) { New-Item -ItemType Directory -Path $currentStagingDir -Force | Out-Null }
+            if (-not (Test-Path -LiteralPath $currentLocalDir)) { New-Item -ItemType Directory -Path $currentLocalDir -Force | Out-Null }
 
-        # Only the files that differ, so an unchanged file is not copied again.
-        $names = @($folder.Group | ForEach-Object { $_.Name })
-        robocopy "$sourceDir" "$currentStagingDir" $names /Z /NJH /NJS /NDL /NFL /NC /NS /NP /R:3 /W:5 | Out-Null
-        if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+            # Only the files that differ, so an unchanged file is not copied again.
+            $names = @($folder.Group | ForEach-Object { $_.Name })
+            robocopy "$sourceDir" "$currentStagingDir" $names /Z /NJH /NJS /NDL /NFL /NC /NS /NP /R:3 /W:5 | Out-Null
+            if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
 
-        $stagedFiles = @(Get-ChildItem -LiteralPath $currentStagingDir -File)
-        $fileIndex = 0
-        foreach ($file in $stagedFiles) {
-            $fileIndex++
-            Write-Progress -Id 2 -ParentId 1 -Activity 'Swapping files' -Status "Moving: $($file.Name)" `
-                -PercentComplete (($fileIndex / $stagedFiles.Count) * 100)
-            Move-Item -LiteralPath $file.FullName -Destination (Join-Path $currentLocalDir $file.Name) -Force
+            $stagedFiles = @(Get-ChildItem -LiteralPath $currentStagingDir -File)
+            $fileIndex = 0
+            foreach ($file in $stagedFiles) {
+                $fileIndex++
+                Write-Progress -Id 2 -ParentId 1 -Activity 'Swapping files' -Status "Moving: $($file.Name)" `
+                    -PercentComplete (($fileIndex / $stagedFiles.Count) * 100)
+                Move-Item -LiteralPath $file.FullName -Destination (Join-Path $currentLocalDir $file.Name) -Force
+            }
+        } catch {
+            Write-Log "  FAILED $relative : $($_.Exception.Message)" 'Red'
+            $errors++
+            $courseFailed = $true
         }
-    } catch {
-        Write-Log "  FAILED $relative : $($_.Exception.Message)" 'Red'
-        $errors++
+        Remove-Item -LiteralPath $currentStagingDir -Recurse -Force -ErrorAction SilentlyContinue
     }
-    Remove-Item -LiteralPath $currentStagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    # Drop this course's staging tree before the next course is copied.
+    $courseStaging = Join-Path $staging $plan.Name
+    if (Test-Path -LiteralPath $courseStaging) { Remove-Item -LiteralPath $courseStaging -Recurse -Force -ErrorAction SilentlyContinue }
+    if (-not $courseFailed) {
+        $copied++
+        Write-Log ("  Copied ({0}): {1}, {2}" -f $label, $plan.Name, (Format-Size $plan.Bytes)) 'Green'
+    }
 }
 
 Write-Progress -Id 2 -Activity 'Swapping files' -Completed
 Write-Progress -Id 1 -Activity 'Overall sync progress' -Completed
+if (-not $DryRun -and (Test-Path -LiteralPath $staging)) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+
+$verb = if ($DryRun) { 'Would copy' } else { 'Copied' }
+if ($DryRun -and $copied -gt 40) { Write-Log "  ... and $($copied - 40) more" 'Yellow' }
+Write-Log ("{0} {1} of {2} course(s)." -f $verb, $copied, $plans.Count) 'Cyan'
+
+if ($noRoom.Count -gt 0) {
+    $noRoomBytes = [long]0
+    foreach ($p in $noRoom) { $noRoomBytes += $p.Bytes }
+    Write-Log ("NO ROOM for {0} course(s), {1}. Tag more courses skip to free space:" -f $noRoom.Count, (Format-Size $noRoomBytes)) 'Red'
+    foreach ($group in ($noRoom | Group-Object Priority | Sort-Object Name)) {
+        Write-Log ("  {0}: {1}" -f $priorityLabel[[int]$group.Name], $group.Count) 'Red'
+    }
+    foreach ($p in ($noRoom | Where-Object { $_.Priority -lt 2 } | Select-Object -First 40)) {
+        Write-Log ("  Left out ({0}): {1}, {2}" -f $priorityLabel[$p.Priority], $p.Name, (Format-Size $p.Bytes)) 'Red'
+    }
+}
 
 $timer.Stop()
-if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
-if ($errors -gt 0) {
-    Write-Log "Sync finished with $errors error(s) in $($timer.Elapsed.ToString('mm\:ss'))." 'Red'
+if ($DryRun) {
+    Write-Log "Dry run finished in $($timer.Elapsed.ToString('mm\:ss')). Nothing was changed." 'Green'
+    exit 0
+}
+if ($errors -gt 0 -or $noRoom.Count -gt 0) {
+    Write-Log ("Sync finished incomplete in {0}: {1} error(s), {2} course(s) left out for lack of space." -f `
+            $timer.Elapsed.ToString('mm\:ss'), $errors, $noRoom.Count) 'Red'
     exit 2
 }
 Write-Log "[Success] Sync finished in $($timer.Elapsed.ToString('mm\:ss'))." 'Green'

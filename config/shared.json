@@ -7,6 +7,7 @@
   "coursePolicyUrl": "https://app.swedenindoorgolf.se/gspro-courses/api/v1/policy",
   "coursePolicyTokenFile": "C:\\SimGolf\\course-policy-token.txt",
   "courseSyncMaxDelete": 50,
+  "courseSyncMinFreeGB": 5,
 
   "statusMonitorUrl": "https://app.swedenindoorgolf.se/sig-status/status",
   "statusMonitorIntervalSeconds": 600,

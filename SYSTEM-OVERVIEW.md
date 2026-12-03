@@ -197,6 +197,9 @@ The booking server (not in this repo) decides what message to show based on:
 4. Copies changed files to a staging directory first
 5. Atomically moves them to the final location (prevents GSPro from reading partial files)
 
+Courses are copied one at a time, favorites first, then other wanted courses, then untagged ones. When the drive
+runs low (`courseSyncMinFreeGB`), the courses that do not fit are left out and reported.
+
 Folders that are not in `skip` are never removed. Run with `-DryRun` to preview.
 
 ---
