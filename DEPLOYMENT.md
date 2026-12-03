@@ -192,9 +192,9 @@ The supervisor will start automatically at next login.
    Get-Content C:\SimGolf\logs\monitor_error.log -Tail 20 -ErrorAction SilentlyContinue
    ```
 
-4. **Test course sync:**
+4. **Test course sync** (needs the policy token in `C:\SimGolf\course-policy-token.txt`):
    ```powershell
-   C:\SimGolf\sig-facility\scripts\course-sync\sync-courses2.ps1
+   C:\SimGolf\sig-facility\scripts\course-sync\sync-courses2.ps1 -DryRun
    ```
 
 5. **Restart computer and verify GSPro auto-starts**

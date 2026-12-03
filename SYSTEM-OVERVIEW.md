@@ -189,12 +189,15 @@ The booking server (not in this repo) decides what message to show based on:
 
 ### 7. Course Sync (on-demand)
 
-`scripts/course-sync/sync-courses2.ps1` copies golf course files from a network share:
+`scripts/course-sync/sync-courses2.ps1` keeps the bay's courses in line with the course policy web app:
 
-1. Scans the remote share (`\\SIGBAY1\sig\gspro-prefetcher\sgt`) for new or changed files
-2. Copies changed files to a staging directory first
-3. Atomically moves them to the final location (prevents GSPro from reading partial files)
-4. Only syncs files with different timestamps or sizes
+1. Fetches the policy (`coursePolicyUrl`, bearer token from `C:\SimGolf\course-policy-token.txt`); aborts if that fails
+2. Removes local course folders the policy lists as `skip`
+3. Scans the remote share (`\\SIGBAY1\sig\gspro-prefetcher\sgt`) for new or changed files in all other folders
+4. Copies changed files to a staging directory first
+5. Atomically moves them to the final location (prevents GSPro from reading partial files)
+
+Folders that are not in `skip` are never removed. Run with `-DryRun` to preview.
 
 ---
 

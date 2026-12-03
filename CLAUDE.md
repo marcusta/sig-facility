@@ -34,7 +34,7 @@ install/         One-time installer, supervisor template, .NET runtime installer
 scripts/
   monitoring/    Disk space reporting to API
   shot-watcher/  Forwards GSPro shots (currentRound.dat) to sig-gsp-data
-  course-sync/   Network share sync with staging
+  course-sync/   Course sync driven by the gspro-courses policy (removes skip, copies the rest)
   gspro-automation/  GSPro control scripts (AHK v1 & v2)
   gspro-settings/    Settings backup/restore
   popup/             Booking info display

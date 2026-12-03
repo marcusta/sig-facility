@@ -4,6 +4,9 @@
   "courseSyncSource": "\\\\SIGBAY1\\sig\\gspro-prefetcher\\sgt",
   "courseSyncDestination": "C:\\Courses",
   "courseSyncStagingPath": "C:\\course_staging",
+  "coursePolicyUrl": "https://app.swedenindoorgolf.se/gspro-courses/api/v1/policy",
+  "coursePolicyTokenFile": "C:\\SimGolf\\course-policy-token.txt",
+  "courseSyncMaxDelete": 50,
 
   "statusMonitorUrl": "https://app.swedenindoorgolf.se/sig-status/status",
   "statusMonitorIntervalSeconds": 600,

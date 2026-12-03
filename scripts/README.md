@@ -28,18 +28,34 @@ scripts/
 ### Course Synchronization (`course-sync/`)
 
 **sync-courses2.ps1**
-- PowerShell-based sync with staging directory approach
-- Compares remote vs local files (by timestamp and size) before copying
-- Uses atomic move operations to prevent corruption during active use
-- Syncs from network share to local courses directory
-- Shows nested progress bars (folder-level and file-level)
-- Safe to run while GSPro is accessing course files
-- Hardcoded configuration at top of file:
-  - `$remote`: Network source (default: `\\SIGBAY1\sig\gspro-prefetcher\sgt`)
-  - `$local`: Local destination (default: `C:\Courses`)
-  - `$staging`: Temporary staging directory (default: `C:\course_staging`)
-- Configuration from `config/shared.json`:
-  - `courseSyncSource`, `courseSyncDestination`, `courseSyncStagingPath`
+
+Syncs courses to the bay, driven by the course policy web app (`gspro-courses`, where courses are tagged
+skip / download worthy / favorite).
+
+- Fetches the policy from `coursePolicyUrl` with the bearer token in `coursePolicyTokenFile`
+- **Removes** every local course folder the policy lists as `skip`
+- **Copies** every other folder on the download server: wanted courses and courses not yet tagged
+- Never removes a local folder that is not in `skip` (local-only courses survive)
+- Fails closed: no policy, an invalid policy or an unreachable download server aborts before the disk is touched
+- Copies through a staging directory and moves files into place, as before
+- Refuses to copy when the drive lacks room for the changed files plus a 5 GB margin
+
+```powershell
+.\sync-courses2.ps1 -DryRun             # show what would be removed and copied
+.\sync-courses2.ps1                     # sync
+.\sync-courses2.ps1 -AllowMassDelete    # first sync of a bay: allow more than courseSyncMaxDelete removals
+.\sync-courses2.ps1 -NoDelete           # copy only
+```
+
+Exit codes: `0` ok, `1` aborted before any change, `2` finished with errors. Each run is appended to
+`<logPath>\course-sync-<yyyy-MM>.log`.
+
+Configuration (`config/shared.json`, per-bay overrides in `config/bays.json`):
+`courseSyncSource`, `courseSyncDestination`, `courseSyncStagingPath`, `coursePolicyUrl`,
+`coursePolicyTokenFile`, `courseSyncMaxDelete`.
+
+Per-bay setup: put the policy token (`GSPRO_POLICY_TOKEN` of the web app) in
+`C:\SimGolf\course-policy-token.txt`. It is a secret and stays out of the repo.
 
 ### GSPro Settings Management (`gspro-settings/`)
 

@@ -1,183 +1,365 @@
+<#
+.SYNOPSIS
+    Syncs GSPro courses to this bay, driven by the course policy web app.
+
+.DESCRIPTION
+    The policy (GET <coursePolicyUrl>, bearer token) lists the course folders
+    tagged "skip". The rule is:
+
+      * a folder in "skip" is removed from this bay if present, never downloaded
+      * every other folder on the download server is copied to this bay
+      * a local folder that is not in "skip" is never removed
+
+    The script fails closed: if the policy cannot be fetched, is not valid, or
+    the download server is unreachable, it exits before touching the disk.
+
+    Config keys (config/shared.json, overridable per bay in config/bays.json):
+      courseSyncSource          share with one folder per course
+      courseSyncDestination     local GSPro courses folder
+      courseSyncStagingPath     local staging folder (same drive as destination)
+      coursePolicyUrl           policy endpoint
+      coursePolicyTokenFile     file holding the bearer token
+                                (default C:\SimGolf\course-policy-token.txt)
+      courseSyncMaxDelete       largest number of folders one run may remove
+                                without -AllowMassDelete (default 50)
+
+.PARAMETER DryRun
+    Show what would be removed and copied. Changes nothing on disk.
+
+.PARAMETER AllowMassDelete
+    Permit a run to remove more than courseSyncMaxDelete folders. Needed for the
+    first sync of a bay; run with -DryRun first.
+
+.PARAMETER NoDelete
+    Copy only. Skip folders are left in place.
+
+.PARAMETER PolicyFile
+    Read the policy from a local JSON file instead of the web app (testing).
+
+.PARAMETER Source
+.PARAMETER Destination
+.PARAMETER Staging
+.PARAMETER PolicyUrl
+.PARAMETER TokenFile
+.PARAMETER MaxDelete
+    Override the corresponding config value (testing).
+
+.NOTES
+    Exit codes: 0 ok, 1 aborted before any change, 2 finished with errors.
+    Written for Windows PowerShell 5.1.
+#>
+[CmdletBinding()]
+param(
+    [switch]$DryRun,
+    [switch]$AllowMassDelete,
+    [switch]$NoDelete,
+    [string]$PolicyFile,
+    [string]$Source,
+    [string]$Destination,
+    [string]$Staging,
+    [string]$PolicyUrl,
+    [string]$TokenFile,
+    [int]$MaxDelete = -1
+)
+
+$ErrorActionPreference = 'Stop'
+
 # --- Configuration ---
-# Load configuration from centralized config system
 $scriptRoot = $PSScriptRoot
 $repoRoot = Split-Path (Split-Path $scriptRoot -Parent) -Parent
 . "$repoRoot\lib\Config.ps1"
 $config = Get-SimGolfConfig
 
-# Get paths from config (with fallback to defaults if not set)
-$remote  = if ($config.courseSyncSource) { $config.courseSyncSource } else { "\\SIGBAY1\sig\gspro-prefetcher\sgt" }
-$local   = if ($config.courseSyncDestination) { $config.courseSyncDestination } else { "C:\Courses" }
-$staging = if ($config.courseSyncStagingPath) { $config.courseSyncStagingPath } else { "C:\course_staging" }
-
-Write-Host "Bay: $($config._hostname) (Logical Bay $($config.logicalBay))" -ForegroundColor Cyan
-Write-Host "Remote: $remote" -ForegroundColor Cyan
-Write-Host "Local: $local" -ForegroundColor Cyan
-
-# --- Load course allow/exclude lists ---
-$excludedFile = Join-Path $repoRoot "config\excluded-courses.json"
-$extrasFile   = Join-Path $repoRoot "config\extra-courses.json"
-
-$excludedFolders = @()
-if (Test-Path $excludedFile) {
-    $excludedFolders = Get-Content $excludedFile -Raw | ConvertFrom-Json
-}
-$extraFolders = @()
-if (Test-Path $extrasFile) {
-    $extraFolders = Get-Content $extrasFile -Raw | ConvertFrom-Json
+function Get-Setting([string]$Override, [string]$Name, [string]$Default) {
+    if ($Override) { return $Override }
+    if ($config.$Name) { return [string]$config.$Name }
+    return $Default
 }
 
-# Build lookup sets for fast membership testing
-$excludedSet = @{}
-foreach ($f in $excludedFolders) { $excludedSet[$f] = $true }
-$extraSet = @{}
-foreach ($f in $extraFolders) { $extraSet[$f] = $true }
+$remote    = Get-Setting $Source      'courseSyncSource'      '\\SIGBAY1\sig\gspro-prefetcher\sgt'
+$local     = Get-Setting $Destination 'courseSyncDestination' 'C:\Courses'
+$staging   = Get-Setting $Staging     'courseSyncStagingPath' 'C:\course_staging'
+$policyUrl = Get-Setting $PolicyUrl   'coursePolicyUrl'       ''
+$tokenFile = Get-Setting $TokenFile   'coursePolicyTokenFile' 'C:\SimGolf\course-policy-token.txt'
+# PowerShell variable names are case-insensitive: keep these distinct from the parameters.
+$deleteLimit = 50
+if ($null -ne $config.courseSyncMaxDelete) { $deleteLimit = [int]$config.courseSyncMaxDelete }
+if ($MaxDelete -ge 0) { $deleteLimit = $MaxDelete }
 
-Write-Host "Excluded courses: $($excludedSet.Count), Extra (protected): $($extraSet.Count)" -ForegroundColor Cyan
+$remote  = $remote.TrimEnd('\')
+$local   = $local.TrimEnd('\')
+$staging = $staging.TrimEnd('\')
+
+# --- Logging ---
+$logFile = $null
+if ($config.logPath -and (Test-Path $config.logPath)) {
+    $logFile = Join-Path $config.logPath ("course-sync-{0}.log" -f (Get-Date -Format 'yyyy-MM'))
+}
+function Write-Log([string]$Message, [string]$Color = 'Gray') {
+    Write-Host $Message -ForegroundColor $Color
+    if ($logFile) {
+        try { Add-Content -Path $logFile -Value ("{0} {1}" -f (Get-Date -Format 's'), $Message) -Encoding UTF8 } catch { }
+    }
+}
+function Stop-Sync([string]$Message) {
+    Write-Log "ABORTED: $Message" 'Red'
+    Write-Log 'Nothing was changed on disk.' 'Red'
+    exit 1
+}
+
+$mode = if ($DryRun) { 'DRY RUN' } else { 'LIVE' }
+Write-Log "=== Course sync ($mode) on $($config._hostname), bay $($config._bayId) ===" 'Cyan'
+Write-Log "Remote: $remote" 'Cyan'
+Write-Log "Local:  $local" 'Cyan'
 
 $timer = [System.Diagnostics.Stopwatch]::StartNew()
 
-# 1. Connection Check
-Write-Host "Connecting to network share..." -ForegroundColor Cyan
-if (!(Test-Path $remote)) {
-    Write-Error "CRITICAL: Cannot reach $remote."
-    exit
+# --- 1. Policy ---
+function Get-PolicyJson {
+    if ($PolicyFile) {
+        if (-not (Test-Path -LiteralPath $PolicyFile)) { Stop-Sync "Policy file not found: $PolicyFile" }
+        Write-Log "Policy: $PolicyFile" 'Cyan'
+        return Get-Content -LiteralPath $PolicyFile -Raw -Encoding UTF8
+    }
+    if (-not $policyUrl) { Stop-Sync 'coursePolicyUrl is not set in the config.' }
+    if (-not (Test-Path -LiteralPath $tokenFile)) { Stop-Sync "Policy token file not found: $tokenFile" }
+    $token = (Get-Content -LiteralPath $tokenFile -Raw).Trim()
+    if (-not $token) { Stop-Sync "Policy token file is empty: $tokenFile" }
+
+    Write-Log "Policy: $policyUrl" 'Cyan'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    try {
+        $response = Invoke-WebRequest -Uri $policyUrl -Headers @{ Authorization = "Bearer $token" } `
+            -UseBasicParsing -TimeoutSec 60
+    } catch {
+        Stop-Sync "Could not fetch the policy: $($_.Exception.Message)"
+    }
+    if ($response.StatusCode -ne 200) { Stop-Sync "Policy endpoint answered $($response.StatusCode)." }
+    return [string]$response.Content
 }
 
-# --- Fetch course manifest (source of truth for valid courses) ---
-$manifestUrl = "https://simulatorgolftour.com/course_manifest.json"
-Write-Host "Fetching course manifest..." -ForegroundColor Cyan
+function Test-FolderName([string]$Name) {
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    if ($Name -ne $Name.Trim()) { return $false }
+    if ($Name -eq '.' -or $Name -eq '..') { return $false }
+    return ($Name.IndexOfAny([char[]]'\/:*?"<>|') -lt 0)
+}
+
+$policyJson = Get-PolicyJson
 try {
-    $manifestJson = (New-Object System.Net.WebClient).DownloadString($manifestUrl)
-    $manifest = $manifestJson | ConvertFrom-Json
-    $manifestFolders = @{}
-    foreach ($course in $manifest) {
-        if ($course.CourseFolder) {
-            $manifestFolders[$course.CourseFolder] = $true
-        }
-    }
-    Write-Host "Manifest: $($manifestFolders.Count) courses" -ForegroundColor Cyan
+    $policy = $policyJson | ConvertFrom-Json
 } catch {
-    Write-Warning "Could not fetch manifest: $_"
-    Write-Warning "Skipping cleanup phase - will only sync from remote share."
-    $manifestFolders = $null
+    Stop-Sync "The policy is not valid JSON: $($_.Exception.Message)"
+}
+if ($null -eq $policy -or $policy -is [array] -or $policy -is [string]) { Stop-Sync 'The policy is not a JSON object.' }
+$propNames = @($policy.PSObject.Properties.Name)
+foreach ($required in 'generatedAt', 'manifestCount', 'skip', 'wanted', 'protected') {
+    if ($propNames -notcontains $required) { Stop-Sync "The policy lacks the '$required' field." }
+}
+if ([int]$policy.manifestCount -lt 1) { Stop-Sync 'The policy reports an empty manifest; refusing to act on it.' }
+
+$ignoreCase = [System.StringComparer]::OrdinalIgnoreCase
+$skipSet = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+$keepSet = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+foreach ($f in @($policy.wanted) + @($policy.protected)) {
+    if ($null -eq $f) { continue }
+    if (-not (Test-FolderName ([string]$f))) { Stop-Sync "The policy has an invalid wanted/protected folder name: '$f'" }
+    [void]$keepSet.Add([string]$f)
+}
+foreach ($f in @($policy.skip)) {
+    if ($null -eq $f) { continue }
+    if (-not (Test-FolderName ([string]$f))) { Stop-Sync "The policy has an invalid skip folder name: '$f'" }
+    # Wanted wins over skip. The web app guarantees this; checked again here.
+    if ($keepSet.Contains([string]$f)) {
+        Write-Log "  Policy lists '$f' as both skip and wanted; keeping it." 'Yellow'
+        continue
+    }
+    [void]$skipSet.Add([string]$f)
+}
+Write-Log ("Policy generated {0}: {1} skip, {2} wanted, {3} courses in manifest" -f `
+        $policy.generatedAt, $skipSet.Count, $keepSet.Count, $policy.manifestCount) 'Cyan'
+
+# --- 2. Preconditions (all checked before anything is changed) ---
+if ($local.Length -lt 4) { Stop-Sync "Refusing to use '$local' as the courses folder." }
+if (-not (Test-Path -LiteralPath $local -PathType Container)) { Stop-Sync "Local courses folder not found: $local" }
+Write-Log 'Connecting to the download server...' 'Cyan'
+if (-not (Test-Path -LiteralPath $remote -PathType Container)) { Stop-Sync "Cannot reach $remote" }
+
+$remoteFolders = @(Get-ChildItem -LiteralPath $remote -Directory)
+if ($remoteFolders.Count -eq 0) { Stop-Sync "$remote has no course folders." }
+
+$localFolders = @(Get-ChildItem -LiteralPath $local -Directory)
+$toRemove = @()
+if (-not $NoDelete) {
+    $toRemove = @($localFolders | Where-Object { $skipSet.Contains($_.Name) })
+}
+if ($toRemove.Count -gt $deleteLimit -and -not $AllowMassDelete -and -not $DryRun) {
+    Stop-Sync ("The policy would remove {0} course folders, more than the limit of {1}. Check with -DryRun, then rerun with -AllowMassDelete." -f $toRemove.Count, $deleteLimit)
 }
 
-# --- Build allowed folder set from manifest ---
-# Allowed = (manifest CourseFolder values NOT in excluded) + extras
-$allowedSet = @{}
-if ($manifestFolders) {
-    foreach ($f in $manifestFolders.Keys) {
-        if (-not $excludedSet.ContainsKey($f)) {
-            $allowedSet[$f] = $true
+$toCopy = @($remoteFolders | Where-Object { -not $skipSet.Contains($_.Name) })
+Write-Log ("Download server: {0} folders, {1} to keep in sync, {2} skipped" -f `
+        $remoteFolders.Count, $toCopy.Count, ($remoteFolders.Count - $toCopy.Count)) 'Cyan'
+
+$errors = 0
+
+# --- 3. Remove skip folders ---
+Write-Log "--- Phase 1: Removing skip courses ---" 'Cyan'
+if ($NoDelete) {
+    Write-Log 'Skipped (-NoDelete).' 'Yellow'
+} elseif ($toRemove.Count -eq 0) {
+    Write-Log 'No skip courses on this bay.' 'Green'
+} else {
+    $removed = 0
+    foreach ($dir in $toRemove) {
+        # Only direct children of the courses folder are ever removed.
+        if ($dir.Parent.FullName.TrimEnd('\') -ne (Get-Item -LiteralPath $local).FullName.TrimEnd('\')) {
+            Write-Log "  Not removing $($dir.FullName): outside the courses folder." 'Red'
+            $errors++
+            continue
+        }
+        if ($DryRun) {
+            Write-Log "  Would remove: $($dir.Name)" 'Yellow'
+            continue
+        }
+        try {
+            if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                # A link: remove the link itself, never what it points to.
+                [IO.Directory]::Delete($dir.FullName, $false)
+            } else {
+                Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
+            }
+            Write-Log "  Removed: $($dir.Name)" 'Red'
+            $removed++
+        } catch {
+            Write-Log "  FAILED to remove $($dir.Name): $($_.Exception.Message)" 'Red'
+            $errors++
         }
     }
-}
-foreach ($f in $extraFolders) {
-    $allowedSet[$f] = $true
-}
-
-Write-Host "Allowed after exclusions: $($allowedSet.Count)" -ForegroundColor Cyan
-
-# --- Cleanup: remove local folders not in allowed set ---
-# Only run cleanup when manifest was fetched successfully (otherwise we don't know what's valid)
-if ($manifestFolders -and (Test-Path $local)) {
-    $localFolders = Get-ChildItem -Path $local -Directory | Select-Object -ExpandProperty Name
-    $removedCount = 0
-    foreach ($lf in $localFolders) {
-        if (-not $allowedSet.ContainsKey($lf)) {
-            $lfPath = Join-Path $local $lf
-            Write-Host "  Removing excluded/unknown course: $lf" -ForegroundColor Red
-            Remove-Item $lfPath -Recurse -Force -ErrorAction SilentlyContinue
-            $removedCount++
-        }
-    }
-    if ($removedCount -gt 0) {
-        Write-Host "Removed $removedCount course folder(s)." -ForegroundColor Yellow
+    if ($DryRun) {
+        Write-Log "Would remove $($toRemove.Count) course folder(s)." 'Yellow'
     } else {
-        Write-Host "No course folders to remove." -ForegroundColor Green
+        Write-Log "Removed $removed of $($toRemove.Count) course folder(s)." 'Yellow'
     }
 }
 
-# 2. Preparation
-if (Test-Path $staging) { Remove-Item $staging -Recurse -Force -ErrorAction SilentlyContinue }
-New-Item -ItemType Directory -Path $staging -Force | Out-Null
-
-Write-Host "--- Phase 1: Analyzing Differences ---" -ForegroundColor Cyan
-
-# 3. Cataloging Remote Files (only allowed folders when manifest is available)
-$remoteFiles = Get-ChildItem -Path $remote -Recurse | Where-Object {
-    if ($_.PSIsContainer) { return $false }
-    if (-not $manifestFolders) { return $true }
-    # Get the top-level folder name from the relative path
-    $rel = $_.FullName.Replace($remote, "").TrimStart("\")
-    $topFolder = $rel.Split("\")[0]
-    return $allowedSet.ContainsKey($topFolder)
-}
+# --- 4. Find what differs ---
+Write-Log "--- Phase 2: Analyzing differences ---" 'Cyan'
 $filesToSync = New-Object System.Collections.Generic.List[PSObject]
-
-foreach ($rFile in $remoteFiles) {
-    $relative = $rFile.FullName.Replace($remote, "").TrimStart("\")
-    $lFile = Join-Path $local $relative
-
-    if (!(Test-Path $lFile) -or (Get-Item $lFile).LastWriteTime -lt $rFile.LastWriteTime -or (Get-Item $lFile).Length -ne $rFile.Length) {
-        $filesToSync.Add($rFile)
+$bytesToSync = [long]0
+$index = 0
+foreach ($courseDir in $toCopy) {
+    $index++
+    Write-Progress -Id 1 -Activity 'Analyzing' -Status "$index of $($toCopy.Count): $($courseDir.Name)" `
+        -PercentComplete (($index / $toCopy.Count) * 100)
+    $prefixLength = $remote.Length
+    try {
+        $remoteFiles = @(Get-ChildItem -LiteralPath $courseDir.FullName -Recurse -File -ErrorAction Stop)
+    } catch {
+        Write-Log "  FAILED to read $($courseDir.Name): $($_.Exception.Message)" 'Red'
+        $errors++
+        continue
+    }
+    foreach ($rFile in $remoteFiles) {
+        $relative = $rFile.FullName.Substring($prefixLength).TrimStart('\')
+        $lPath = Join-Path $local $relative
+        $lFile = $null
+        if (Test-Path -LiteralPath $lPath -PathType Leaf) { $lFile = Get-Item -LiteralPath $lPath -Force }
+        if ($null -eq $lFile -or $lFile.LastWriteTime -lt $rFile.LastWriteTime -or $lFile.Length -ne $rFile.Length) {
+            $filesToSync.Add([PSCustomObject]@{
+                    Source      = $rFile.FullName
+                    SourceDir   = $rFile.DirectoryName
+                    RelativeDir = $rFile.DirectoryName.Substring($prefixLength).TrimStart('\')
+                    Name        = $rFile.Name
+                    Length      = $rFile.Length
+                })
+            $bytesToSync += $rFile.Length
+        }
     }
 }
+Write-Progress -Id 1 -Activity 'Analyzing' -Completed
+
+function Format-Size([long]$Bytes) { return ('{0:N1} GB' -f ($Bytes / 1GB)) }
 
 if ($filesToSync.Count -eq 0) {
     $timer.Stop()
-    Write-Host "Everything is already in sync. (Time: $($timer.Elapsed.ToString('mm\:ss')))" -ForegroundColor Green
-    exit
+    Write-Log "All courses are already in sync. (Time: $($timer.Elapsed.ToString('mm\:ss')))" 'Green'
+    if ($errors -gt 0) { Write-Log "Finished with $errors error(s)." 'Red'; exit 2 }
+    exit 0
 }
 
-Write-Host "Detected $($filesToSync.Count) items to update." -ForegroundColor Yellow
-Write-Host "`n--- Phase 2: Robust Staging & Move ---" -ForegroundColor Cyan
+$coursesToSync = @($filesToSync | ForEach-Object { $_.RelativeDir.Split('\')[0] } | Sort-Object -Unique)
+Write-Log ("{0} file(s) in {1} course(s) to copy, {2}." -f $filesToSync.Count, $coursesToSync.Count, (Format-Size $bytesToSync)) 'Yellow'
 
-# 4. Processing Folders with Nested Progress
-$folders = $filesToSync | Group-Object DirectoryName
+# Free space: the copy passes through staging, then moves into place.
+$drive = (Get-Item -LiteralPath $local).PSDrive
+$margin = [long]5GB
+if ($drive -and $null -ne $drive.Free) {
+    Write-Log ("Free on {0}: {1}" -f $drive.Name, (Format-Size $drive.Free)) 'Cyan'
+    if (-not $DryRun -and ($drive.Free - $margin) -lt $bytesToSync) {
+        Write-Log ("NOT COPYING: needs {0} plus a {1} margin, only {2} free. Tag more courses skip." -f `
+                (Format-Size $bytesToSync), (Format-Size $margin), (Format-Size $drive.Free)) 'Red'
+        exit 2
+    }
+}
+
+if ($DryRun) {
+    foreach ($c in ($coursesToSync | Select-Object -First 40)) { Write-Log "  Would copy: $c" 'Yellow' }
+    if ($coursesToSync.Count -gt 40) { Write-Log "  ... and $($coursesToSync.Count - 40) more" 'Yellow' }
+    $timer.Stop()
+    Write-Log "Dry run finished in $($timer.Elapsed.ToString('mm\:ss')). Nothing was changed." 'Green'
+    exit 0
+}
+
+# --- 5. Copy through staging, then move into place ---
+Write-Log "--- Phase 3: Staging and move ---" 'Cyan'
+if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+New-Item -ItemType Directory -Path $staging -Force | Out-Null
+
+$folders = @($filesToSync | Group-Object SourceDir)
 $folderCount = 0
-
 foreach ($folder in $folders) {
     $folderCount++
     $sourceDir = $folder.Name
-    $relative = $sourceDir.Replace($remote, "").TrimStart("\")
-    
+    $relative = $folder.Group[0].RelativeDir
     $currentStagingDir = Join-Path $staging $relative
-    $currentLocalDir   = Join-Path $local $relative
+    $currentLocalDir = Join-Path $local $relative
 
-    # Main Progress Bar (Folders)
-    $folderPercent = ($folderCount / $folders.Count) * 100
-    Write-Progress -Id 1 -Activity "Overall Sync Progress" -Status "Folder $folderCount of $($folders.Count): $relative" -PercentComplete $folderPercent
+    Write-Progress -Id 1 -Activity 'Overall sync progress' -Status "Folder $folderCount of $($folders.Count): $relative" `
+        -PercentComplete (($folderCount / $folders.Count) * 100)
 
-    if (!(Test-Path $currentStagingDir)) { New-Item -ItemType Directory -Path $currentStagingDir -Force | Out-Null }
-    if (!(Test-Path $currentLocalDir)) { New-Item -ItemType Directory -Path $currentLocalDir -Force | Out-Null }
+    try {
+        if (-not (Test-Path -LiteralPath $currentStagingDir)) { New-Item -ItemType Directory -Path $currentStagingDir -Force | Out-Null }
+        if (-not (Test-Path -LiteralPath $currentLocalDir)) { New-Item -ItemType Directory -Path $currentLocalDir -Force | Out-Null }
 
-    # Robocopy into staging
-    robocopy "$sourceDir" "$currentStagingDir" /XO /Z /LEV:1 /NJH /NJS /NDL /NFL /NC /NS /NP /R:3 /W:5 | Out-Null
+        # Only the files that differ, so an unchanged file is not copied again.
+        $names = @($folder.Group | ForEach-Object { $_.Name })
+        robocopy "$sourceDir" "$currentStagingDir" $names /Z /NJH /NJS /NDL /NFL /NC /NS /NP /R:3 /W:5 | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
 
-    # Atomic Move with Sub-Progress
-    $stagedFiles = Get-ChildItem -Path $currentStagingDir | Where-Object { !$_.PSIsContainer }
-    $fileIndex = 0
-    foreach ($file in $stagedFiles) {
-        $fileIndex++
-        $filePercent = ($fileIndex / $stagedFiles.Count) * 100
-        
-        # Sub-Progress Bar (Files within current folder)
-        Write-Progress -Id 2 -ParentId 1 -Activity "Swapping Files" -Status "Moving: $($file.Name)" -PercentComplete $filePercent
-        
-        $destFile = Join-Path $currentLocalDir $file.Name
-        Move-Item -Path $file.FullName -Destination $destFile -Force
+        $stagedFiles = @(Get-ChildItem -LiteralPath $currentStagingDir -File)
+        $fileIndex = 0
+        foreach ($file in $stagedFiles) {
+            $fileIndex++
+            Write-Progress -Id 2 -ParentId 1 -Activity 'Swapping files' -Status "Moving: $($file.Name)" `
+                -PercentComplete (($fileIndex / $stagedFiles.Count) * 100)
+            Move-Item -LiteralPath $file.FullName -Destination (Join-Path $currentLocalDir $file.Name) -Force
+        }
+    } catch {
+        Write-Log "  FAILED $relative : $($_.Exception.Message)" 'Red'
+        $errors++
     }
-
-    # Remove staging folder for this course immediately after move
-    Remove-Item $currentStagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $currentStagingDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# Cleanup Progress Bars
-Write-Progress -Id 2 -Activity "Swapping Files" -Completed
-Write-Progress -Id 1 -Activity "Overall Sync Progress" -Completed
+Write-Progress -Id 2 -Activity 'Swapping files' -Completed
+Write-Progress -Id 1 -Activity 'Overall sync progress' -Completed
 
 $timer.Stop()
-if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
-Write-Host "`n[Success] Sync finished safely in $($timer.Elapsed.ToString('mm\:ss'))." -ForegroundColor Green
+if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+if ($errors -gt 0) {
+    Write-Log "Sync finished with $errors error(s) in $($timer.Elapsed.ToString('mm\:ss'))." 'Red'
+    exit 2
+}
+Write-Log "[Success] Sync finished in $($timer.Elapsed.ToString('mm\:ss'))." 'Green'
+exit 0
