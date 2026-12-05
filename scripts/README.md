@@ -34,8 +34,11 @@ skip / download worthy / favorite).
 
 - Fetches the policy from `coursePolicyUrl` with the bearer token in `coursePolicyTokenFile`
 - **Removes** every local course folder the policy lists as `skip`
-- **Copies** every other folder on the download server: wanted courses and courses not yet tagged
-- Never removes a local folder that is not in `skip` (local-only courses survive)
+- **Copies** every folder the policy lists as `download`: all manifest courses that are not skip, plus folders
+  outside the manifest that were set to *Distribute* in the web app
+- Leaves every other folder alone, on the server and on the bay: not copied, not removed
+- Reports the download server's folder list to the web app on each run (also in a dry run), so folders outside the
+  manifest show up in its **Server folders** tab. `-NoReport` turns that off
 - Fails closed: no policy, an invalid policy or an unreachable download server aborts before the disk is touched
 - Copies through a staging directory and moves files into place, as before
 - Removes skip courses **before** copying, so the freed space is available
@@ -56,6 +59,20 @@ Exit codes: `0` ok, `1` aborted before any change, `2` finished with errors or w
 Configuration (`config/shared.json`, per-bay overrides in `config/bays.json`):
 `courseSyncSource`, `courseSyncDestination`, `courseSyncStagingPath`, `coursePolicyUrl`,
 `coursePolicyTokenFile`, `courseSyncMaxDelete`, `courseSyncMinFreeGB`.
+
+**report-course-inventory.ps1**
+
+Posts the names of the course folders on the download server to the web app. Sends names only and changes nothing
+on disk. Schedule it on the download server (SIG-DOWNLOAD); it needs no other file from this repo:
+
+```powershell
+.\report-course-inventory.ps1 -Path D:\path\to\sgt `
+    -Url https://app.swedenindoorgolf.se/gspro-courses/api/v1/inventory `
+    -TokenFile C:\SimGolf\course-policy-token.txt
+```
+
+In the web app, each folder the manifest lacks is then set to *Distribute* (own courses, GSPro's own courses),
+*Block* (takedowns: removed from bays) or left undecided (not copied, not removed).
 
 Per-bay setup: put the policy token (`GSPRO_POLICY_TOKEN` of the web app) in
 `C:\SimGolf\course-policy-token.txt`. It is a secret and stays out of the repo.

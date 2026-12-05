@@ -193,14 +193,16 @@ The booking server (not in this repo) decides what message to show based on:
 
 1. Fetches the policy (`coursePolicyUrl`, bearer token from `C:\SimGolf\course-policy-token.txt`); aborts if that fails
 2. Removes local course folders the policy lists as `skip`
-3. Scans the remote share (`\\SIGBAY1\sig\gspro-prefetcher\sgt`) for new or changed files in all other folders
+3. Scans the remote share (`\\SIGBAY1\sig\gspro-prefetcher\sgt`) for new or changed files in the folders the
+   policy lists as `download`; folders outside the manifest are only in that list when the operator chose to
+   distribute them in the web app
 4. Copies changed files to a staging directory first
 5. Atomically moves them to the final location (prevents GSPro from reading partial files)
 
 Courses are copied one at a time, favorites first, then other wanted courses, then untagged ones. When the drive
 runs low (`courseSyncMinFreeGB`), the courses that do not fit are left out and reported.
 
-Folders that are not in `skip` are never removed. Run with `-DryRun` to preview.
+Folders that are not in `skip` are never removed. Each run reports the share's folder list to the web app. Run with `-DryRun` to preview.
 
 ---
 

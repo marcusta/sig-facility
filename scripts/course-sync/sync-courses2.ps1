@@ -7,8 +7,13 @@
     tagged "skip". The rule is:
 
       * a folder in "skip" is removed from this bay if present, never downloaded
-      * every other folder on the download server is copied to this bay
-      * a local folder that is not in "skip" is never removed
+      * a folder in "download" is copied from the download server
+      * any other folder is left alone: not copied, not removed
+
+    "download" is every course in the manifest that is not skip, plus the
+    folders outside the manifest that the operator chose to distribute. Each run
+    also reports the download server's folder list to the web app, which is how
+    folders outside the manifest get classified there.
 
     The script fails closed: if the policy cannot be fetched, is not valid, or
     the download server is unreachable, it exits before touching the disk.
@@ -42,6 +47,9 @@
 .PARAMETER PolicyFile
     Read the policy from a local JSON file instead of the web app (testing).
 
+.PARAMETER NoReport
+    Do not report the download server's folder list to the web app.
+
 .PARAMETER Source
 .PARAMETER Destination
 .PARAMETER Staging
@@ -61,6 +69,7 @@ param(
     [switch]$DryRun,
     [switch]$AllowMassDelete,
     [switch]$NoDelete,
+    [switch]$NoReport,
     [string]$PolicyFile,
     [string]$Source,
     [string]$Destination,
@@ -165,7 +174,7 @@ try {
 }
 if ($null -eq $policy -or $policy -is [array] -or $policy -is [string]) { Stop-Sync 'The policy is not a JSON object.' }
 $propNames = @($policy.PSObject.Properties.Name)
-foreach ($required in 'generatedAt', 'manifestCount', 'skip', 'wanted', 'protected') {
+foreach ($required in 'generatedAt', 'manifestCount', 'skip', 'wanted', 'protected', 'download') {
     if ($propNames -notcontains $required) { Stop-Sync "The policy lacks the '$required' field." }
 }
 if ([int]$policy.manifestCount -lt 1) { Stop-Sync 'The policy reports an empty manifest; refusing to act on it.' }
@@ -194,8 +203,21 @@ foreach ($f in @($policy.skip)) {
     }
     [void]$skipSet.Add([string]$f)
 }
-Write-Log ("Policy generated {0}: {1} skip, {2} wanted, {3} courses in manifest" -f `
-        $policy.generatedAt, $skipSet.Count, $keepSet.Count, $policy.manifestCount) 'Cyan'
+$downloadSet = New-Object 'System.Collections.Generic.HashSet[string]' $ignoreCase
+foreach ($f in @($policy.download)) {
+    if ($null -eq $f) { continue }
+    if (-not (Test-FolderName ([string]$f))) { Stop-Sync "The policy has an invalid download folder name: '$f'" }
+    if ($skipSet.Contains([string]$f)) {
+        # Never copy what is about to be removed, never remove what should be copied.
+        Write-Log "  Policy lists '$f' as both skip and download; leaving it alone." 'Yellow'
+        [void]$skipSet.Remove([string]$f)
+        continue
+    }
+    [void]$downloadSet.Add([string]$f)
+}
+if ($downloadSet.Count -eq 0) { Stop-Sync 'The policy has an empty download list; refusing to act on it.' }
+Write-Log ("Policy generated {0}: {1} to download, {2} skip, {3} courses in manifest" -f `
+        $policy.generatedAt, $downloadSet.Count, $skipSet.Count, $policy.manifestCount) 'Cyan'
 
 # --- 2. Preconditions (all checked before anything is changed) ---
 if ($local.Length -lt 4) { Stop-Sync "Refusing to use '$local' as the courses folder." }
@@ -215,9 +237,28 @@ if ($toRemove.Count -gt $deleteLimit -and -not $AllowMassDelete -and -not $DryRu
     Stop-Sync ("The policy would remove {0} course folders, more than the limit of {1}. Check with -DryRun, then rerun with -AllowMassDelete." -f $toRemove.Count, $deleteLimit)
 }
 
-$toCopy = @($remoteFolders | Where-Object { -not $skipSet.Contains($_.Name) })
-Write-Log ("Download server: {0} folders, {1} to keep in sync, {2} skipped" -f `
-        $remoteFolders.Count, $toCopy.Count, ($remoteFolders.Count - $toCopy.Count)) 'Cyan'
+$toCopy = @($remoteFolders | Where-Object { $downloadSet.Contains($_.Name) })
+$unlisted = @($remoteFolders | Where-Object { -not $downloadSet.Contains($_.Name) -and -not $skipSet.Contains($_.Name) })
+Write-Log ("Download server: {0} folders, {1} to keep in sync, {2} skip, {3} not in the policy" -f `
+        $remoteFolders.Count, $toCopy.Count, ($remoteFolders.Count - $toCopy.Count - $unlisted.Count), $unlisted.Count) 'Cyan'
+if ($unlisted.Count -gt 0) {
+    Write-Log ("{0} folder(s) on the download server are not in the manifest and not classified; they are left alone. Decide in the web app, Server folders tab." -f $unlisted.Count) 'Yellow'
+    if ($DryRun) {
+        foreach ($u in ($unlisted | Select-Object -First 60)) { Write-Log "  Not in policy: $($u.Name)" 'Yellow' }
+        if ($unlisted.Count -gt 60) { Write-Log "  ... and $($unlisted.Count - 60) more" 'Yellow' }
+    }
+}
+
+# Tell the web app which folders the download server holds. Best effort.
+if (-not $NoReport -and -not $PolicyFile -and $policyUrl) {
+    $inventoryUrl = if ($config.courseInventoryUrl) { [string]$config.courseInventoryUrl } else { $policyUrl -replace '/policy/?$', '/inventory' }
+    try {
+        & (Join-Path $scriptRoot 'report-course-inventory.ps1') -Path $remote -Url $inventoryUrl -TokenFile $tokenFile
+        if ($LASTEXITCODE -ne 0) { Write-Log 'Could not report the folder list to the web app (the sync continues).' 'Yellow' }
+    } catch {
+        Write-Log "Could not report the folder list to the web app: $($_.Exception.Message)" 'Yellow'
+    }
+}
 
 $errors = 0
 
