@@ -47,6 +47,14 @@ global UI_ENFORCE_MS    := 2000  ; UI enforcement every 2s
 global BLINK_TICK_MS    := 150   ; Blink engine tick rate
 global BOOKING_POLL_MS  := 60000 ; Booking message poll interval
 
+; Stuck middle button watchdog (see MButtonWatchdogTick)
+global MBUTTON_CHECK_MS := 1000          ; Check interval
+global MBUTTON_STUCK_MS := 15000         ; Down this long = treat as stuck
+global MBUTTON_RELEASE_RETRY_MS := 60000 ; Retry release while still stuck
+global mbuttonDownSince := 0
+global mbuttonReported := false
+global mbuttonLastRelease := 0
+
 ; ##################################################################
 ; CLI FLAGS
 ; ##################################################################
@@ -273,6 +281,10 @@ try {
 if !OverlayMgr
     LogStatus("Warning: Could not read bay identity for overlay")
 InitBooking()
+
+; Start the stuck middle button watchdog before the boot sequence: the
+; stuck state has been seen right after a reboot, before GSPro starts.
+SetTimer(MButtonWatchdogTick, MBUTTON_CHECK_MS)
 
 ; Detect whether GSPro is already running before launch
 global gsproAlreadyRunning := WinExist(GAME_WINDOW) ? true : false
@@ -1116,6 +1128,7 @@ CleanupAndExit() {
     SetTimer(BlinkEngineTick, 0)
     SetTimer(RecoveryTick, 0)
     SetTimer(BookingPollTick, 0)
+    SetTimer(MButtonWatchdogTick, 0)
 
     if OverlayMgr
         OverlayMgr.Cleanup()
@@ -1130,6 +1143,160 @@ CleanupAndExit() {
     if WinExist(REPLICA_WINDOW)
         WinClose(REPLICA_WINDOW)
     ExitApp()
+}
+
+; ##################################################################
+; STUCK MIDDLE BUTTON WATCHDOG
+; ##################################################################
+; BAY02 has had episodes where Windows reports the middle mouse button as
+; held down and ordinary clicks stop working everywhere except the WebView2
+; help button. It was present right after a reboot, before our scripts ran,
+; and a synthetic middle-button-up (mouse_event 0x40) cleared it.
+; When the button has been down for MBUTTON_STUCK_MS this logs a snapshot
+; of windows, mouse capture and processes, then sends a middle button up.
+; Settings and state are declared at the top of the script.
+
+IsKeyDownAsync(vk) {
+    return (DllCall("GetAsyncKeyState", "Int", vk, "Short") & 0x8000) != 0
+}
+
+MButtonWatchdogTick() {
+    global mbuttonDownSince, mbuttonReported, mbuttonLastRelease
+
+    if !IsKeyDownAsync(0x04) {
+        if mbuttonReported
+            LogStatus("Middle button no longer down (after " . Round((A_TickCount - mbuttonDownSince) / 1000) . "s)", false)
+        mbuttonDownSince := 0
+        mbuttonReported := false
+        mbuttonLastRelease := 0
+        return
+    }
+
+    if (mbuttonDownSince = 0) {
+        mbuttonDownSince := A_TickCount
+        return
+    }
+    if (A_TickCount - mbuttonDownSince < MBUTTON_STUCK_MS)
+        return
+
+    if !mbuttonReported {
+        mbuttonReported := true
+        LogStatus("Middle button down for " . Round((A_TickCount - mbuttonDownSince) / 1000) . "s - input snapshot follows", false)
+        try LogInputSnapshot()
+        catch as e
+            LogStatus("  snapshot failed: " . e.Message, false)
+    }
+
+    if (mbuttonLastRelease = 0 || A_TickCount - mbuttonLastRelease >= MBUTTON_RELEASE_RETRY_MS) {
+        mbuttonLastRelease := A_TickCount
+        ; Same call that cleared the state by hand on BAY02 (MOUSEEVENTF_MIDDLEUP)
+        LogStatus("Sending middle button up", false)
+        DllCall("mouse_event", "UInt", 0x40, "UInt", 0, "UInt", 0, "UInt", 0, "UPtr", 0)
+        SetTimer(CheckMButtonAfterRelease, -1000)
+    }
+}
+
+CheckMButtonAfterRelease() {
+    if IsKeyDownAsync(0x04)
+        LogStatus("  middle button still down after release attempt", false)
+    else
+        LogStatus("  release attempt cleared the middle button", false)
+}
+
+LogInputSnapshot() {
+    ; Keys and buttons that are down right now
+    down := ""
+    for name, vk in Map("LButton", 0x01, "RButton", 0x02, "MButton", 0x04, "XButton1", 0x05, "XButton2", 0x06
+            , "Shift", 0x10, "Ctrl", 0x11, "Alt", 0x12, "LWin", 0x5B, "RWin", 0x5C) {
+        if IsKeyDownAsync(vk)
+            down .= name . " "
+    }
+    LogStatus("  keys down: " . (down = "" ? "none" : Trim(down)), false)
+
+    ; Foreground window and its thread's input state
+    fg := DllCall("GetForegroundWindow", "Ptr")
+    LogStatus("  foreground: " . DescribeWindow(fg), false)
+    LogThreadInput("  foreground thread", fg)
+
+    ; Window under the cursor
+    CoordMode("Mouse", "Screen")
+    MouseGetPos(&mx, &my, &underHwnd, &underCtrl)
+    LogStatus("  cursor " . mx . "," . my . " over: " . DescribeWindow(underHwnd) . (underCtrl != "" ? " | control " . underCtrl : ""), false)
+    LogThreadInput("  cursor thread", underHwnd)
+
+    ; Visible top-level windows in z-order (top first), plus any thread
+    ; that holds mouse capture or is in a move/size or menu loop
+    LogStatus("  windows (top first):", false)
+    seenThreads := Map()
+    n := 0
+    for hwnd in WinGetList() {
+        try {
+            WinGetPos(, , &w, &h, hwnd)
+            if (w = 0 || h = 0)
+                continue
+        } catch {
+            continue
+        }
+        n++
+        if (n > 20)
+            break
+        LogStatus("    " . n . ". " . DescribeWindow(hwnd), false)
+        tid := DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "Ptr", 0, "UInt")
+        if !seenThreads.Has(tid) {
+            seenThreads[tid] := true
+            LogThreadInput("       thread", hwnd, true)
+        }
+    }
+
+    ; All running process names (to compare with a normal session)
+    names := Map()
+    for proc in ComObjGet("winmgmts:").ExecQuery("Select Name from Win32_Process")
+        names[StrLower(proc.Name)] := true
+    list := ""
+    for name in names
+        list .= name . " "
+    LogStatus("  processes: " . Trim(list), false)
+}
+
+; Logs capture / move-size / menu state for the GUI thread owning hwnd.
+; With onlyIfActive, logs nothing when the thread has none of these.
+LogThreadInput(label, hwnd, onlyIfActive := false) {
+    if !hwnd
+        return
+    tid := DllCall("GetWindowThreadProcessId", "Ptr", hwnd, "Ptr", 0, "UInt")
+    ; GUITHREADINFO: cbSize, flags, 6 HWNDs, RECT
+    gti := Buffer(8 + 6 * A_PtrSize + 16, 0)
+    NumPut("UInt", gti.Size, gti, 0)
+    if !DllCall("GetGUIThreadInfo", "UInt", tid, "Ptr", gti) {
+        if !onlyIfActive
+            LogStatus(label . " " . tid . ": no GUI thread info", false)
+        return
+    }
+    flags    := NumGet(gti, 4, "UInt")
+    capture  := NumGet(gti, 8 + 2 * A_PtrSize, "Ptr")
+    moveSize := NumGet(gti, 8 + 4 * A_PtrSize, "Ptr")
+    ; GUI_INMOVESIZE 0x2, GUI_INMENUMODE 0x4, GUI_POPUPMENUMODE 0x10
+    if (onlyIfActive && !capture && !moveSize && !(flags & 0x16))
+        return
+    LogStatus(label . " " . tid . ": flags=" . Format("0x{:X}", flags)
+        . " capture=" . (capture ? DescribeWindow(capture) : "none")
+        . " moveSize=" . (moveSize ? DescribeWindow(moveSize) : "none"), false)
+}
+
+DescribeWindow(hwnd) {
+    if !hwnd
+        return "none"
+    try {
+        WinGetPos(&x, &y, &w, &h, hwnd)
+        exStyle := WinGetExStyle(hwnd)
+        return WinGetProcessName(hwnd) . " | " . WinGetClass(hwnd) . " | " . SubStr(WinGetTitle(hwnd), 1, 60)
+            . " | " . x . "," . y . " " . w . "x" . h
+            . ((exStyle & 0x8) ? " | topmost" : "")
+            . ((exStyle & 0x20) ? " | transparent" : "")
+            . ((exStyle & 0x80000) ? " | layered" : "")
+    } catch {
+        return "hwnd " . hwnd . " (gone)"
+    }
 }
 
 ; ##################################################################

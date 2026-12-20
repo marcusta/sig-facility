@@ -56,6 +56,7 @@ scripts/
 - USB relay control (CP210x) for physical indicator lamp with blink patterns
   - If the relay is missing at startup or a write fails, the script retries `InitializeRelay()` every 60s and stays quiet in between
   - Writes `C:\SimGolf\relay-status.json` (`enabled`, `connected`, `port`, `error`, `updatedAt`); `scripts/monitoring/check-status.ps1` sends these as `relay*` fields to the status API
+- Stuck middle mouse button watchdog: if Windows reports the middle button down for 15s (seen on BAY02, even right after reboot; ordinary clicks then stop working everywhere except WebView2 overlays), it logs a snapshot (keys down, foreground/cursor windows, z-order, mouse capture, processes) and sends a synthetic middle-button-up, retrying every 60s
 - Debug overlay GUI (auto-collapse when stable)
 - Window hierarchy management (game fullscreen, overlay always-on-top, connector behind)
 
